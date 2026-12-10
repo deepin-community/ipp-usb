@@ -17,85 +17,560 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// Quirks represents device-specific quirks
-type Quirks struct {
-	Origin           string            // file:line of definition
-	Model            string            // Device model name
-	Blacklist        bool              // Blacklist the device
-	HttpHeaders      map[string]string // HTTP header override
-	UsbMaxInterfaces uint              // Max number of USB interfaces
-	DisableFax       bool              // Disable fax for device
-	ResetMethod      QuirksResetMethod // Device reset method
-	InitDelay        time.Duration     // Delay before 1st IPP-USB request
-	RequestDelay     time.Duration     // Delay between IPP-USB requests
-	Index            int               // Incremented in order of loading
+// Quirk represents a single quirk
+type Quirk struct {
+	Origin    string       // file:line of definition
+	Match     string       // Match pattern
+	MatchHWID *HWIDPattern // HWID match pattern or nil
+	Name      string       // Quirk name
+	RawValue  string       // Quirk raw (not parsed) value
+	Parsed    interface{}  // Parsed Value
+	LoadOrder int          // Incremented in order of loading
 }
 
-// QuirksResetMethod represents how to reset a device
-// during initialization
-type QuirksResetMethod int
-
-// QuirksResetUnset - reset method not specified
-// QuirksResetNone  - don't reset device at all
-// QuirksResetSoft  - use class-specific soft reset
-// QuirksResetHard  - use USB hard reset
+// Quirk names. Use these constants instead of literal strings,
+// so compiler will catch a mistake:
 const (
-	QuirksResetUnset QuirksResetMethod = iota
-	QuirksResetNone
-	QuirksResetSoft
-	QuirksResetHard
+	QuirkNmBlacklist             = "blacklist"
+	QuirkNmBuggyIppResponses     = "buggy-ipp-responses"
+	QuirkNmDisableFax            = "disable-fax"
+	QuirkNmDisableScan           = "disable-scan"
+	QuirkNmIgnoreIppStatus       = "ignore-ipp-status"
+	QuirkNmInitDelay             = "init-delay"
+	QuirkNmInitReset             = "init-reset"
+	QuirkNmInitRetryPartial      = "init-retry-partial"
+	QuirkNmInitTimeout           = "init-timeout"
+	QuirkNmMfg                   = "mfg"
+	QuirkNmModel                 = "model"
+	QuirkNmRequestDelay          = "request-delay"
+	QuirkNmUsbMaxInterfaces      = "usb-max-interfaces"
+	QuirkNmUsbSendDelayThreshold = "usb-send-delay-threshold"
+	QuirkNmUsbSendDelay          = "usb-send-delay"
+	QuirkNmZlpRecvHack           = "zlp-recv-hack"
+	QuirkNmZlpSend               = "zlp-send"
 )
 
-// String returns textual representation of QuirksResetMethod
-func (m QuirksResetMethod) String() string {
+// quirkParse maps quirk names into appropriate parsing methods,
+// which defines value syntax and resulting type.
+var quirkParse = map[string]func(*Quirk) error{
+	QuirkNmBlacklist:             (*Quirk).parseBool,
+	QuirkNmBuggyIppResponses:     (*Quirk).parseQuirkBuggyIppRsp,
+	QuirkNmDisableFax:            (*Quirk).parseBool,
+	QuirkNmDisableScan:           (*Quirk).parseBool,
+	QuirkNmIgnoreIppStatus:       (*Quirk).parseBool,
+	QuirkNmInitDelay:             (*Quirk).parseDuration,
+	QuirkNmInitReset:             (*Quirk).parseQuirkResetMethod,
+	QuirkNmInitRetryPartial:      (*Quirk).parseBool,
+	QuirkNmInitTimeout:           (*Quirk).parseDuration,
+	QuirkNmMfg:                   (*Quirk).parseString,
+	QuirkNmModel:                 (*Quirk).parseString,
+	QuirkNmRequestDelay:          (*Quirk).parseDuration,
+	QuirkNmUsbMaxInterfaces:      (*Quirk).parseUint,
+	QuirkNmUsbSendDelay:          (*Quirk).parseDuration,
+	QuirkNmUsbSendDelayThreshold: (*Quirk).parseUint,
+	QuirkNmZlpRecvHack:           (*Quirk).parseBool,
+	QuirkNmZlpSend:               (*Quirk).parseBool,
+}
+
+// quirkDefaultStrings contains default values for quirks, in
+// a string form.
+var quirkDefaultStrings = map[string]string{
+	QuirkNmBlacklist:             "false",
+	QuirkNmBuggyIppResponses:     "reject",
+	QuirkNmDisableFax:            "false",
+	QuirkNmDisableScan:           "false",
+	QuirkNmIgnoreIppStatus:       "false",
+	QuirkNmInitDelay:             "0",
+	QuirkNmInitReset:             "none",
+	QuirkNmInitRetryPartial:      "false",
+	QuirkNmInitTimeout:           DevInitTimeout.String(),
+	QuirkNmMfg:                   "",
+	QuirkNmModel:                 "",
+	QuirkNmRequestDelay:          "0",
+	QuirkNmUsbMaxInterfaces:      "0",
+	QuirkNmUsbSendDelay:          "0",
+	QuirkNmUsbSendDelayThreshold: "0",
+	QuirkNmZlpRecvHack:           "false",
+	QuirkNmZlpSend:               "false",
+}
+
+// quirkDefault contains default values for quirks, precompiled.
+var quirkDefault = make(map[string]*Quirk)
+
+// init populates quirkDefault using quirk values from quirkDefaultStrings.
+func init() {
+	for name, value := range quirkDefaultStrings {
+		q := &Quirk{
+			Origin:    "default",
+			Match:     "*",
+			Name:      name,
+			RawValue:  value,
+			LoadOrder: math.MaxInt32,
+		}
+
+		parse := quirkParse[name]
+		err := parse(q)
+		if err != nil {
+			panic(err)
+		}
+
+		quirkDefault[name] = q
+	}
+}
+
+// isHTTP reports if Quirk is the HTTP header quirk
+func (q *Quirk) isHTTP() bool {
+	return strings.HasPrefix(q.Name, "http-")
+}
+
+// isHTTP reports if Quirk is matched by HWID
+func (q *Quirk) isHWID() bool {
+	return q.MatchHWID != nil
+}
+
+// parseString parses and saves [Quirk.RawValue] as string.
+func (q *Quirk) parseString() error {
+	q.Parsed = q.RawValue
+	return nil
+}
+
+// parseBool parses and saves [Quirk.RawValue] as bool.
+func (q *Quirk) parseBool() error {
+	switch q.RawValue {
+	case "true":
+		q.Parsed = true
+	case "false":
+		q.Parsed = false
+	default:
+		return fmt.Errorf("%q: must be true or false", q.RawValue)
+	}
+
+	return nil
+}
+
+// parseUint parses [Quirk.RawValue] as unsigned int.
+func (q *Quirk) parseUint() error {
+	v, err := strconv.ParseUint(q.RawValue, 10, 32)
+	if err != nil {
+		return fmt.Errorf("%q: invalid unsigned integer", q.RawValue)
+	}
+
+	q.Parsed = uint(v)
+	return nil
+}
+
+// parseDuration parses [Quirk.RawValue] as time.Duration.
+func (q *Quirk) parseDuration() error {
+	// Try to parse as uint. If OK, interpret it
+	// as a millisecond time.
+	ms, err := strconv.ParseUint(q.RawValue, 10, 32)
+	if err == nil {
+		q.Parsed = time.Millisecond * time.Duration(ms)
+		return nil
+	}
+
+	// Try to use time.ParseDuration.
+	//
+	if strings.HasPrefix(q.RawValue, "+") ||
+		strings.HasPrefix(q.RawValue, "-") {
+		// Note, time.ParseDuration allows signed duration,
+		// but we don't.
+		return fmt.Errorf("%q: invalid duration", q.RawValue)
+	}
+
+	v, err := time.ParseDuration(q.RawValue)
+	if err == nil && v >= 0 {
+		q.Parsed = v
+		return nil
+	}
+
+	return fmt.Errorf("%q: invalid duration", q.RawValue)
+}
+
+// parseQuirkBuggyIppRsp parses [Quirk.RawValue] as QuirkBuggyIppRsp.
+func (q *Quirk) parseQuirkBuggyIppRsp() error {
+	switch q.RawValue {
+	case "allow":
+		q.Parsed = QuirkBuggyIppRspAllow
+	case "reject":
+		q.Parsed = QuirkBuggyIppRspReject
+	case "sanitize":
+		q.Parsed = QuirkBuggyIppRspSanitize
+	default:
+		s := q.RawValue
+		return fmt.Errorf("%q: must be allow, reject or sanitize", s)
+	}
+
+	return nil
+}
+
+// parseQuirkResetMethod parses [Quirk.RawValue] as QuirkResetMethod.
+func (q *Quirk) parseQuirkResetMethod() error {
+	switch q.RawValue {
+	case "none":
+		q.Parsed = QuirkResetNone
+	case "soft":
+		if q.isHWID() {
+			return fmt.Errorf("%s = %s not available in HWID mode",
+				q.Name, q.RawValue)
+		}
+
+		q.Parsed = QuirkResetSoft
+	case "hard":
+		q.Parsed = QuirkResetHard
+	default:
+		return fmt.Errorf("%q: must be none, soft or hard", q.RawValue)
+	}
+
+	return nil
+}
+
+// QuirkResetMethod represents how to reset a device
+// during initialization
+type QuirkResetMethod int
+
+// QuirkResetUnset - reset method not specified
+// QuirkResetNone  - don't reset device at all
+// QuirkResetSoft  - use class-specific soft reset
+// QuirkResetHard  - use USB hard reset
+const (
+	QuirkResetNone QuirkResetMethod = iota
+	QuirkResetSoft
+	QuirkResetHard
+)
+
+// String returns textual representation of QuirkResetMethod
+func (m QuirkResetMethod) String() string {
 	switch m {
-	case QuirksResetUnset:
-		return "unset"
-	case QuirksResetNone:
+	case QuirkResetNone:
 		return "none"
-	case QuirksResetSoft:
+	case QuirkResetSoft:
 		return "soft"
-	case QuirksResetHard:
+	case QuirkResetHard:
 		return "hard"
 	}
 
 	return fmt.Sprintf("unknown (%d)", int(m))
 }
 
-// empty returns true, if Quirks are actually empty
-func (q *Quirks) empty() bool {
-	return !q.Blacklist &&
-		len(q.HttpHeaders) == 0 &&
-		q.UsbMaxInterfaces == 0 &&
-		!q.DisableFax &&
-		q.ResetMethod == QuirksResetUnset &&
-		q.InitDelay == 0 &&
-		q.RequestDelay == 0
+// QuirkBuggyIppRsp defines, how to handle buggy IPP responses
+type QuirkBuggyIppRsp int
+
+// QuirkBuggyIppRspReject   - ipp-usb will reject bad IPP responses
+// QuirkBuggyIppRspAllow    - ipp-usb will allow bad IPP responses
+// QuirkBuggyIppRspSanitize - bad ipp responses will be sanitized (fixed)
+const (
+	QuirkBuggyIppRspReject QuirkBuggyIppRsp = iota
+	QuirkBuggyIppRspAllow
+	QuirkBuggyIppRspSanitize
+)
+
+// String returns textual representation of QuirkBuggyIppRsp
+func (m QuirkBuggyIppRsp) String() string {
+	switch m {
+	case QuirkBuggyIppRspReject:
+		return "reject"
+	case QuirkBuggyIppRspAllow:
+		return "allow"
+	case QuirkBuggyIppRspSanitize:
+		return "sanitize"
+	}
+
+	return fmt.Sprintf("unknown (%d)", int(m))
 }
 
-// QuirksSet represents collection of quirks
-type QuirksSet []*Quirks
+// Quirks is the collection of Quirk, indexed by Quirk.Name.
+// All quirks in the collection have a unique name.
+//
+// It is used for two purposes:
+//   - to represent a section in the quirks file
+//   - to represent set of quirks, applied to the particular device.
+type Quirks struct {
+	byName      map[string]*Quirk // Quirks by name
+	weights     map[string]int    // Matching weights
+	HTTPHeaders map[string]string // HTTP header override
+}
 
-// LoadQuirksSet creates new QuirksSet and loads its content from a directory
-func LoadQuirksSet(paths ...string) (QuirksSet, error) {
-	qset := QuirksSet{}
+// NewQuirks returns a new Quirks structure
+func NewQuirks() *Quirks {
+	return &Quirks{
+		byName:      make(map[string]*Quirk),
+		weights:     make(map[string]int),
+		HTTPHeaders: make(map[string]string),
+	}
+}
+
+// put adds Quirk to Quirks, or replaces existing one, if any.
+func (quirks *Quirks) put(q *Quirk) {
+	quirks.byName[q.Name] = q
+
+	if q.isHTTP() {
+		// Canonicalize and save HTTP header name
+		hdr := http.CanonicalHeaderKey(q.Name[5:])
+		quirks.HTTPHeaders[hdr] = q.RawValue
+	}
+}
+
+// prioritizeAndSave puts Quirk to Quirks, if it is either not in the set yet
+// or has higher priority that existing one
+func (quirks *Quirks) prioritizeAndSave(q *Quirk, weight int) {
+	prev := quirks.byName[q.Name]
+	prevWeight := quirks.weights[q.Name]
+
+	save := false
+
+	switch {
+	// Always save, if the Quirk is not yet in the set
+	case prev == nil:
+		save = true
+	// Choose by matching weight (more specific match wins)
+	case weight > prevWeight:
+		save = true
+	case weight < prevWeight:
+
+	// Choose by load order (first loaded wins)
+	case q.LoadOrder > prev.LoadOrder:
+		save = true
+	}
+
+	if save {
+		quirks.put(q)
+		quirks.weights[q.Name] = weight
+	}
+}
+
+// PullByHWID pulls matching quirks from the QuirksDb.
+// Match is performed by HWID.
+//
+// Matches quirks are saved into the receiver.
+func (quirks *Quirks) PullByHWID(qdb QuirksDb, vid, pid uint16) {
+	for _, dbquirks := range qdb {
+		for _, q := range dbquirks.byName {
+			if q.isHWID() {
+				weight := q.MatchHWID.Match(vid, pid)
+				if weight >= 0 {
+					quirks.prioritizeAndSave(q, weight)
+				}
+			}
+		}
+	}
+}
+
+// PullByModelName pulls matching quirks from the QuirksDb.
+// Match is performed by the model name.
+//
+// Matches quirks are saved into the receiver.
+func (quirks *Quirks) PullByModelName(qdb QuirksDb, model string) {
+	for _, dbquirks := range qdb {
+		for _, q := range dbquirks.byName {
+			if !q.isHWID() {
+				// Note, by multiplying GlobMatch by 2,
+				// we have the following:
+				//   - Exact HWID match is the must
+				//     weightful. Its weight is math.MaxUint32
+				//   - The default (all-wildcard) match is
+				//     the least weightful. Its weight is 0.
+				//   - Any non-default model-name match is
+				//     more weightful, that the wildcard
+				//     HWID match, which weight is 1
+				//   - Weight of any non-default model-name
+				//     match is proportional to the length of
+				//     the non-wildcard matched part and
+				//     it is between the wildcard and exact
+				//     HWID match.
+				weight := 2 * GlobMatch(model, q.Match)
+				if weight >= 0 {
+					quirks.prioritizeAndSave(q, weight)
+				}
+			}
+		}
+	}
+}
+
+// WriteLog writes Quirks to log.
+func (quirks *Quirks) WriteLog(title string, log *Logger) {
+	if quirks.IsEmpty() {
+		log.Debug(' ', "%s: EMPTY", title)
+		return
+	}
+
+	log.Debug(' ', "%s:", title)
+
+	prevMatch := ""
+	for _, q := range quirks.All() {
+		val := q.RawValue
+		if _, isStr := q.Parsed.(string); isStr {
+			val = strconv.Quote(val)
+		}
+
+		if q.Match != prevMatch {
+			prevMatch = q.Match
+			log.Debug(' ', "  [%s]", q.Match)
+		}
+
+		log.Debug(' ', "    ; (%s)", q.Origin)
+		log.Debug(' ', "    %s = %s", q.Name, val)
+	}
+}
+
+// IsEmpty reports if Quirks are empty
+func (quirks *Quirks) IsEmpty() bool {
+	return len(quirks.byName) == 0
+}
+
+// Get returns quirk by name.
+func (quirks *Quirks) Get(name string) *Quirk {
+	q := quirks.byName[name]
+	if q == nil {
+		q = quirkDefault[name]
+	}
+
+	return q
+}
+
+// All returns all quirks in the collection. This method is
+// intended mostly for diagnostic purposes (logging, dumping,
+// testing and so on).
+func (quirks *Quirks) All() []*Quirk {
+	qq := make([]*Quirk, 0, len(quirks.byName))
+	for _, q := range quirks.byName {
+		qq = append(qq, q)
+	}
+
+	sort.Slice(qq, func(i, j int) bool {
+		return qq[i].Name < qq[j].Name
+	})
+
+	return qq
+}
+
+// GetBlacklist returns effective "blacklist" parameter,
+// taking the whole set into consideration.
+func (quirks *Quirks) GetBlacklist() bool {
+	return quirks.Get(QuirkNmBlacklist).Parsed.(bool)
+}
+
+// GetBuggyIppRsp returns effective "buggy-ipp-responses" parameter
+// taking the whole set into consideration.
+func (quirks *Quirks) GetBuggyIppRsp() QuirkBuggyIppRsp {
+	return quirks.Get(QuirkNmBuggyIppResponses).Parsed.(QuirkBuggyIppRsp)
+}
+
+// GetDisableFax returns effective "disable-fax" parameter,
+// taking the whole set into consideration.
+func (quirks *Quirks) GetDisableFax() bool {
+	return quirks.Get(QuirkNmDisableFax).Parsed.(bool)
+}
+
+// GetDisableScan returns effective "disable-scan" parameter,
+// taking the whole set into consideration.
+func (quirks *Quirks) GetDisableScan() bool {
+	return quirks.Get(QuirkNmDisableScan).Parsed.(bool)
+}
+
+// GetIgnoreIppStatus returns effective "ignore-ipp-status" parameter,
+// taking the whole set into consideration.
+func (quirks *Quirks) GetIgnoreIppStatus() bool {
+	return quirks.Get(QuirkNmIgnoreIppStatus).Parsed.(bool)
+}
+
+// GetInitDelay returns effective "init-delay" parameter
+// taking the whole set into consideration.
+func (quirks *Quirks) GetInitDelay() time.Duration {
+	return quirks.Get(QuirkNmInitDelay).Parsed.(time.Duration)
+}
+
+// GetInitRetryPartial returns effective "init-retry-partial" parameter
+// taking the whole set into consideration.
+func (quirks *Quirks) GetInitRetryPartial() bool {
+	return quirks.Get(QuirkNmInitRetryPartial).Parsed.(bool)
+}
+
+// GetInitReset returns effective "init-reset" parameter
+// taking the whole set into consideration.
+func (quirks *Quirks) GetInitReset() QuirkResetMethod {
+	return quirks.Get(QuirkNmInitReset).Parsed.(QuirkResetMethod)
+}
+
+// GetInitTimeout returns effective "init-timeout" parameter
+// taking the whole set into consideration.
+func (quirks *Quirks) GetInitTimeout() time.Duration {
+	return quirks.Get(QuirkNmInitTimeout).Parsed.(time.Duration)
+}
+
+// GetMfg returns effective "mfg" parameter
+// taking the whole set into consideration.
+func (quirks *Quirks) GetMfg() string {
+	return quirks.Get(QuirkNmMfg).Parsed.(string)
+}
+
+// GetModel returns effective "model" parameter
+// taking the whole set into consideration.
+func (quirks *Quirks) GetModel() string {
+	return quirks.Get(QuirkNmModel).Parsed.(string)
+}
+
+// GetRequestDelay returns effective "request-delay" parameter
+// taking the whole set into consideration.
+func (quirks *Quirks) GetRequestDelay() time.Duration {
+	return quirks.Get(QuirkNmRequestDelay).Parsed.(time.Duration)
+}
+
+// GetUsbMaxInterfaces returns effective "usb-max-interfaces" parameter,
+// taking the whole set into consideration.
+func (quirks *Quirks) GetUsbMaxInterfaces() uint {
+	return quirks.Get(QuirkNmUsbMaxInterfaces).Parsed.(uint)
+}
+
+// GetUsbSendDelayThreshold returns effective "usb-send-delay-threshold"
+// parameter taking the whole set into consideration.
+func (quirks *Quirks) GetUsbSendDelayThreshold() uint {
+	return quirks.Get(QuirkNmUsbSendDelayThreshold).Parsed.(uint)
+}
+
+// GetUsbSendDelay returns effective "usb-send-delay" parameter
+// taking the whole set into consideration.
+func (quirks *Quirks) GetUsbSendDelay() time.Duration {
+	return quirks.Get(QuirkNmUsbSendDelay).Parsed.(time.Duration)
+}
+
+// GetZlpRecvHack returns effective "zlp-send" parameter,
+// taking the whole set into consideration.
+func (quirks *Quirks) GetZlpRecvHack() bool {
+	return quirks.Get(QuirkNmZlpRecvHack).Parsed.(bool)
+}
+
+// GetZlpSend returns effective "zlp-send" parameter,
+// taking the whole set into consideration.
+func (quirks *Quirks) GetZlpSend() bool {
+	return quirks.Get(QuirkNmZlpSend).Parsed.(bool)
+}
+
+// QuirksDb represents in-memory data base of Quirks, as loaded
+// from the disk files.
+type QuirksDb []*Quirks
+
+// LoadQuirksSet creates new QuirksDb and loads its content from a directory
+func LoadQuirksSet(paths ...string) (QuirksDb, error) {
+	qdb := QuirksDb{}
 
 	for _, path := range paths {
-		err := qset.readDir(path)
+		err := qdb.readDir(path)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	return qset, nil
+	return qdb, nil
 }
 
 // readDir loads all Quirks from a directory
-func (qset *QuirksSet) readDir(path string) error {
+func (qdb *QuirksDb) readDir(path string) error {
 	files, err := ioutil.ReadDir(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -107,7 +582,7 @@ func (qset *QuirksSet) readDir(path string) error {
 	for _, file := range files {
 		if file.Mode().IsRegular() &&
 			strings.HasSuffix(file.Name(), ".conf") {
-			err = qset.readFile(filepath.Join(path, file.Name()))
+			err = qdb.readFile(filepath.Join(path, file.Name()))
 			if err != nil {
 				return err
 			}
@@ -118,7 +593,7 @@ func (qset *QuirksSet) readDir(path string) error {
 }
 
 // readFile reads all Quirks from a file
-func (qset *QuirksSet) readFile(file string) error {
+func (qdb *QuirksDb) readFile(file string) error {
 	// Open quirks file
 	ini, err := OpenIniFileWithRecType(file)
 	if err != nil {
@@ -128,7 +603,10 @@ func (qset *QuirksSet) readFile(file string) error {
 	defer ini.Close()
 
 	// Load all quirks
-	var q *Quirks
+	var quirks *Quirks
+	var matchHWID *HWIDPattern
+	var loadOrder int
+
 	for err == nil {
 		var rec *IniRecord
 		rec, err = ini.Next()
@@ -136,52 +614,57 @@ func (qset *QuirksSet) readFile(file string) error {
 			break
 		}
 
+		origin := fmt.Sprintf("%s:%d", rec.File, rec.Line)
+
 		// Get Quirks structure
 		if rec.Type == IniRecordSection {
-			q = &Quirks{
-				Origin:      fmt.Sprintf("%s:%d", rec.File, rec.Line),
-				Model:       rec.Section,
-				HttpHeaders: make(map[string]string),
-				Index:       len(*qset),
-			}
-			qset.Add(q)
+			matchHWID = ParseHWIDPattern(rec.Section)
+			quirks = NewQuirks()
+			qdb.Add(quirks)
 
 			continue
-		} else if q == nil {
-			err = fmt.Errorf("%s:%d: %q = %q out of any section",
-				rec.File, rec.Line, rec.Key, rec.Value)
+		} else if quirks == nil {
+			err = fmt.Errorf("%s: %q = %q out of any section",
+				origin, rec.Key, rec.Value)
 			break
 		}
 
-		// Update Quirks data
-		if strings.HasPrefix(rec.Key, "http-") {
-			key := http.CanonicalHeaderKey(rec.Key[5:])
-			q.HttpHeaders[key] = rec.Value
-			continue
+		if found := quirks.byName[rec.Key]; found != nil {
+			err = fmt.Errorf("%s: %q already defined at %s",
+				origin, rec.Key, found.Origin)
+			return err
 		}
 
-		switch rec.Key {
-		case "blacklist":
-			err = confLoadBinaryKey(&q.Blacklist, rec,
-				"false", "true")
-
-		case "usb-max-interfaces":
-			err = confLoadUintKeyRange(&q.UsbMaxInterfaces, rec,
-				1, math.MaxUint32)
-
-		case "disable-fax":
-			err = confLoadBinaryKey(&q.DisableFax, rec,
-				"false", "true")
-
-		case "init-reset":
-			err = confLoadQuirksResetMethodKey(&q.ResetMethod, rec)
-
-		case "init-delay":
-			err = confLoadDurationKey(&q.InitDelay, rec)
-
-		case "request-delay":
-			err = confLoadDurationKey(&q.RequestDelay, rec)
+		q := &Quirk{
+			Origin:    origin,
+			Match:     rec.Section,
+			MatchHWID: matchHWID,
+			Name:      rec.Key,
+			RawValue:  rec.Value,
+			LoadOrder: loadOrder,
 		}
+
+		loadOrder++
+
+		if q.isHTTP() {
+			q.Name = strings.ToLower(q.Name)
+			q.Parsed = q.RawValue
+		} else {
+			parse := quirkParse[q.Name]
+			if parse == nil {
+				// Ignore unknown keys, it may be due to
+				// downgrade of the ipp-usb
+				continue
+			}
+
+			err := parse(q)
+			if err != nil {
+				err = fmt.Errorf("%s: %s", origin, err)
+				return err
+			}
+		}
+
+		quirks.put(q)
 	}
 
 	if err == io.EOF {
@@ -191,146 +674,7 @@ func (qset *QuirksSet) readFile(file string) error {
 	return err
 }
 
-// Add appends Quirks to QuirksSet
-func (qset *QuirksSet) Add(q *Quirks) {
-	*qset = append(*qset, q)
-}
-
-// ByModelName returns a subset of quirks, applicable for
-// specific device, matched by model name
-//
-// In a case of multiple match, quirks are returned in
-// the from most prioritized to least prioritized order
-//
-// Duplicates are removed: if some parameter is set by
-// more prioritized entry, it is removed from the less
-// prioritized entries. Entries, that in result become
-// empty, are removed at all
-func (qset QuirksSet) ByModelName(model string) QuirksSet {
-	type item struct {
-		q        *Quirks
-		matchlen int
-	}
-	var list []item
-
-	// Get list of matching quirks
-	for _, q := range qset {
-		matchlen := GlobMatch(model, q.Model)
-		if matchlen >= 0 {
-			list = append(list, item{q, matchlen})
-		}
-	}
-
-	// Sort the list by matchlen, in decreasing order
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].matchlen != list[j].matchlen {
-			return list[i].matchlen > list[j].matchlen
-		}
-		return list[i].q.Index < list[j].q.Index
-	})
-
-	// Rebuild it into the slice of *Quirks
-	quirks := make(QuirksSet, len(list))
-	for i := range list {
-		quirks[i] = list[i].q
-	}
-
-	// Remove duplicates and empty entries
-	httpHeaderSeen := make(map[string]struct{})
-	out := 0
-	for in, q := range quirks {
-		// Note, here we avoid modification of the HttpHeaders
-		// map in the original Quirks structure
-		//
-		// Unfortunately, Golang misses immutable types,
-		// so we must be very careful here
-		q2 := &Quirks{}
-		*q2 = *q
-		q2.HttpHeaders = make(map[string]string)
-
-		for name, value := range quirks[in].HttpHeaders {
-			if _, seen := httpHeaderSeen[name]; !seen {
-				httpHeaderSeen[name] = struct{}{}
-				q2.HttpHeaders[name] = value
-			}
-		}
-
-		if !q2.empty() {
-			quirks[out] = q2
-			out++
-		}
-	}
-
-	quirks = quirks[:out]
-
-	return quirks
-}
-
-// GetBlacklist returns effective Blacklist parameter,
-// taking the whole set into consideration
-func (qset QuirksSet) GetBlacklist() bool {
-	for _, q := range qset {
-		if q.Blacklist {
-			return true
-		}
-	}
-
-	return false
-}
-
-// GetUsbMaxInterfaces returns effective UsbMaxInterfaces parameter,
-// taking the whole set into consideration
-func (qset QuirksSet) GetUsbMaxInterfaces() uint {
-	for _, q := range qset {
-		if q.UsbMaxInterfaces != 0 {
-			return q.UsbMaxInterfaces
-		}
-	}
-
-	return 0
-}
-
-// GetDisableFax returns effective DisableFax parameter,
-// taking the whole set into consideration
-func (qset QuirksSet) GetDisableFax() bool {
-	for _, q := range qset {
-		if q.DisableFax {
-			return true
-		}
-	}
-
-	return false
-}
-
-// GetResetMethod returns effective ResetMethod parameter
-func (qset QuirksSet) GetResetMethod() QuirksResetMethod {
-	for _, q := range qset {
-		if q.ResetMethod != QuirksResetUnset {
-			return q.ResetMethod
-		}
-	}
-
-	return QuirksResetNone
-}
-
-// GetInitDelay returns effective InitDelay parameter
-func (qset QuirksSet) GetInitDelay() time.Duration {
-	for _, q := range qset {
-		if q.InitDelay != 0 {
-			return q.InitDelay
-		}
-	}
-
-	return 0
-}
-
-// GetRequestDelay returns effective RequestDelay parameter
-func (qset QuirksSet) GetRequestDelay() time.Duration {
-	for _, q := range qset {
-		if q.RequestDelay != 0 {
-			return q.RequestDelay
-		}
-	}
-
-	return 0
+// Add appends Quirks to QuirksDb
+func (qdb *QuirksDb) Add(q *Quirks) {
+	*qdb = append(*qdb, q)
 }

@@ -10,14 +10,11 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"time"
+	"unicode"
 )
 
 const (
@@ -27,76 +24,62 @@ const (
 
 // Configuration represents a program configuration
 type Configuration struct {
-	HTTPMinPort       int       // Starting port number for HTTP to bind to
-	HTTPMaxPort       int       // Ending port number for HTTP to bind to
-	DNSSdEnable       bool      // Enable DNS-SD advertising
-	LoopbackOnly      bool      // Use only loopback interface
-	IPV6Enable        bool      // Enable IPv6 advertising
-	LogDevice         LogLevel  // Per-device LogLevel mask
-	LogMain           LogLevel  // Main log LogLevel mask
-	LogConsole        LogLevel  // Console  LogLevel mask
-	LogMaxFileSize    int64     // Maximum log file size
-	LogMaxBackupFiles uint      // Count of files preserved during rotation
-	ColorConsole      bool      // Enable ANSI colors on console
-	Quirks            QuirksSet // Device quirks
+	HTTPMinPort        int            // Starting port number for HTTP to bind to
+	HTTPMaxPort        int            // Ending port number for HTTP to bind to
+	DNSSdEnable        bool           // Enable DNS-SD advertising
+	LoopbackOnly       bool           // Use only loopback interface
+	IPV6Enable         bool           // Enable IPv6 advertising
+	ConfAuthUID        []*AuthUIDRule // [auth uid], parsed
+	LogDevice          LogLevel       // Per-device LogLevel mask
+	LogMain            LogLevel       // Main log LogLevel mask
+	LogConsole         LogLevel       // Console  LogLevel mask
+	LogMaxFileSize     int64          // Maximum log file size
+	LogMaxBackupFiles  uint           // Count of files preserved during rotation
+	LogAllPrinterAttrs bool           // Get *all* printer attrs, for logging
+	ColorConsole       bool           // Enable ANSI colors on console
+	Quirks             QuirksDb       // Quirks data base
 }
 
 // Conf contains a global instance of program configuration
 var Conf = Configuration{
-	HTTPMinPort:       60000,
-	HTTPMaxPort:       65535,
-	DNSSdEnable:       true,
-	LoopbackOnly:      true,
-	IPV6Enable:        true,
-	LogDevice:         LogDebug,
-	LogMain:           LogDebug,
-	LogConsole:        LogDebug,
-	LogMaxFileSize:    256 * 1024,
-	LogMaxBackupFiles: 5,
-	ColorConsole:      true,
+	HTTPMinPort:        60000,
+	HTTPMaxPort:        65535,
+	DNSSdEnable:        true,
+	LoopbackOnly:       true,
+	IPV6Enable:         true,
+	ConfAuthUID:        nil,
+	LogDevice:          LogDebug,
+	LogMain:            LogDebug,
+	LogConsole:         LogDebug,
+	LogMaxFileSize:     256 * 1024,
+	LogMaxBackupFiles:  5,
+	LogAllPrinterAttrs: false,
+	ColorConsole:       true,
 }
 
 // ConfLoad loads the program configuration
 func ConfLoad() error {
-	// Obtain path to executable directory
-	exepath, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("conf: %s", err)
-	}
-
-	exepath = filepath.Dir(exepath)
-
 	// Build list of configuration files
-	files := []string{
-		filepath.Join(PathConfDir, ConfFileName),
-		filepath.Join(exepath, ConfFileName),
+	files := filepath.SplitList(PathConfDirList)
+	for i := range files {
+		files[i] = filepath.Join(files[i], ConfFileName)
 	}
 
 	// Load file by file
 	for _, file := range files {
-		err = confLoadInternal(file)
+		err := confLoadInternal(file)
 		if err != nil {
-			return fmt.Errorf("conf: %s", err)
+			return err
 		}
 	}
 
 	// Load quirks
-	quirksDirs := []string{
-		PathQuirksDir,
-		PathConfQuirksDir,
-		filepath.Join(exepath, "ipp-usb-quirks"),
-	}
+	quirksDirs := filepath.SplitList(PathQuirksDirList)
 
-	if err == nil {
-		Conf.Quirks, err = LoadQuirksSet(quirksDirs...)
-	}
+	var err error
+	Conf.Quirks, err = LoadQuirksSet(quirksDirs...)
 
 	return err
-}
-
-// Create "bad value" error
-func confBadValue(rec *IniRecord, format string, args ...interface{}) error {
-	return fmt.Errorf(rec.Key+": "+format, args...)
 }
 
 // Load the program configuration -- internal version
@@ -120,34 +103,40 @@ func confLoadInternal(path string) error {
 			break
 		}
 
-		switch rec.Section {
-		case "network":
-			switch rec.Key {
-			case "http-min-port":
-				err = confLoadIPPortKey(&Conf.HTTPMinPort, rec)
-			case "http-max-port":
-				err = confLoadIPPortKey(&Conf.HTTPMaxPort, rec)
-			case "dns-sd":
-				err = confLoadBinaryKey(&Conf.DNSSdEnable, rec, "disable", "enable")
-			case "interface":
-				err = confLoadBinaryKey(&Conf.LoopbackOnly, rec, "all", "loopback")
-			case "ipv6":
-				err = confLoadBinaryKey(&Conf.IPV6Enable, rec, "disable", "enable")
+		switch {
+		case confMatchName(rec.Section, "network"):
+			switch {
+			case confMatchName(rec.Key, "http-min-port"):
+				err = rec.LoadIPPort(&Conf.HTTPMinPort)
+			case confMatchName(rec.Key, "http-max-port"):
+				err = rec.LoadIPPort(&Conf.HTTPMaxPort)
+			case confMatchName(rec.Key, "dns-sd"):
+				err = rec.LoadNamedBool(&Conf.DNSSdEnable, "disable", "enable")
+			case confMatchName(rec.Key, "interface"):
+				err = rec.LoadNamedBool(&Conf.LoopbackOnly, "all", "loopback")
+			case confMatchName(rec.Key, "ipv6"):
+				err = rec.LoadNamedBool(&Conf.IPV6Enable, "disable", "enable")
 			}
-		case "logging":
-			switch rec.Key {
-			case "device-log":
-				err = confLoadLogLevelKey(&Conf.LogDevice, rec)
-			case "main-log":
-				err = confLoadLogLevelKey(&Conf.LogMain, rec)
-			case "console-log":
-				err = confLoadLogLevelKey(&Conf.LogConsole, rec)
-			case "console-color":
-				err = confLoadBinaryKey(&Conf.ColorConsole, rec, "disable", "enable")
-			case "max-file-size":
-				err = confLoadSizeKey(&Conf.LogMaxFileSize, rec)
-			case "max-backup-files":
-				err = confLoadUintKey(&Conf.LogMaxBackupFiles, rec)
+
+		case confMatchName(rec.Section, "auth uid"):
+			err = rec.LoadAuthUIDRules(&Conf.ConfAuthUID)
+
+		case confMatchName(rec.Section, "logging"):
+			switch {
+			case confMatchName(rec.Key, "device-log"):
+				err = rec.LoadLogLevel(&Conf.LogDevice)
+			case confMatchName(rec.Key, "main-log"):
+				err = rec.LoadLogLevel(&Conf.LogMain)
+			case confMatchName(rec.Key, "console-log"):
+				err = rec.LoadLogLevel(&Conf.LogConsole)
+			case confMatchName(rec.Key, "console-color"):
+				err = rec.LoadNamedBool(&Conf.ColorConsole, "disable", "enable")
+			case confMatchName(rec.Key, "max-file-size"):
+				err = rec.LoadSize(&Conf.LogMaxFileSize)
+			case confMatchName(rec.Key, "max-backup-files"):
+				err = rec.LoadUint(&Conf.LogMaxBackupFiles)
+			case confMatchName(rec.Key, "get-all-printer-attrs"):
+				err = rec.LoadBool(&Conf.LogAllPrinterAttrs)
 			}
 		}
 	}
@@ -164,145 +153,36 @@ func confLoadInternal(path string) error {
 	return nil
 }
 
-// Load IP port key
-func confLoadIPPortKey(out *int, rec *IniRecord) error {
-	port, err := strconv.Atoi(rec.Value)
-	if err == nil && (port < 1 || port > 65535) {
-		err = confBadValue(rec, "must be in range 1...65535")
-	}
-	if err != nil {
-		return err
-	}
+// confMatchName tells if section or key name matches
+// the pattern
+//   - match is case-insensitive
+//   - difference in amount of free space is ignored
+//   - leading and trailing space is ignored
+func confMatchName(name, pattern string) bool {
+	name = strings.TrimSpace(name)
+	pattern = strings.TrimSpace(pattern)
 
-	*out = int(port)
-	return nil
-}
+	for name != "" && pattern != "" {
+		c1 := rune(name[0])
+		c2 := rune(pattern[0])
 
-// Load the binary key
-func confLoadBinaryKey(out *bool, rec *IniRecord, vFalse, vTrue string) error {
-	switch rec.Value {
-	case vFalse:
-		*out = false
-		return nil
-	case vTrue:
-		*out = true
-		return nil
-	default:
-		return confBadValue(rec, "must be %s or %s", vFalse, vTrue)
-	}
-}
+		switch {
+		case unicode.IsSpace(c1):
+			if !unicode.IsSpace(c2) {
+				return false
+			}
 
-// Load LogLevel key
-func confLoadLogLevelKey(out *LogLevel, rec *IniRecord) error {
-	var mask LogLevel
-	for _, s := range strings.Split(rec.Value, ",") {
-		s = strings.TrimSpace(s)
-		switch s {
-		case "":
-		case "error":
-			mask |= LogError
-		case "info":
-			mask |= LogInfo | LogError
-		case "debug":
-			mask |= LogDebug | LogInfo | LogError
-		case "trace-ipp":
-			mask |= LogTraceIPP | LogDebug | LogInfo | LogError
-		case "trace-escl":
-			mask |= LogTraceESCL | LogDebug | LogInfo | LogError
-		case "trace-http":
-			mask |= LogTraceHTTP | LogDebug | LogInfo | LogError
-		case "trace-usb":
-			mask |= LogTraceUSB | LogDebug | LogInfo | LogError
-		case "all", "trace-all":
-			mask |= LogAll & ^LogTraceUSB
+			name = strings.TrimSpace(name)
+			pattern = strings.TrimSpace(pattern)
+
+		case c1 == c2:
+			name = name[1:]
+			pattern = pattern[1:]
+
 		default:
-			return confBadValue(rec, "invalid log level %q", s)
+			return false
 		}
 	}
 
-	*out = mask
-	return nil
-}
-
-// Load QuirksResetMethod key
-func confLoadQuirksResetMethodKey(out *QuirksResetMethod, rec *IniRecord) error {
-	switch rec.Value {
-	case "none":
-		*out = QuirksResetNone
-		return nil
-	case "soft":
-		*out = QuirksResetSoft
-		return nil
-	case "hard":
-		*out = QuirksResetHard
-		return nil
-	default:
-		return confBadValue(rec, "must be none, soft or hard")
-	}
-}
-
-// Load time.Duration key
-func confLoadDurationKey(out *time.Duration, rec *IniRecord) error {
-	var ms uint
-	err := confLoadUintKey(&ms, rec)
-	if err == nil {
-		*out = time.Millisecond * time.Duration(ms)
-	}
-	return err
-}
-
-// Load size key
-func confLoadSizeKey(out *int64, rec *IniRecord) error {
-	units := uint64(1)
-
-	if l := len(rec.Value); l > 0 {
-		switch rec.Value[l-1] {
-		case 'k', 'K':
-			units = 1024
-		case 'm', 'M':
-			units = 1024 * 1024
-		}
-
-		if units != 1 {
-			rec.Value = rec.Value[:l-1]
-		}
-	}
-
-	sz, err := strconv.ParseUint(rec.Value, 10, 64)
-	if err != nil {
-		return confBadValue(rec, "%q: invalid size", rec.Value)
-	}
-
-	if sz > uint64(math.MaxInt64/units) {
-		return confBadValue(rec, "size too large")
-	}
-
-	*out = int64(sz * units)
-	return nil
-}
-
-// Load unsigned integer key
-func confLoadUintKey(out *uint, rec *IniRecord) error {
-	num, err := strconv.ParseUint(rec.Value, 10, 0)
-	if err != nil {
-		return confBadValue(rec, "%q: invalid number", rec.Value)
-	}
-
-	*out = uint(num)
-	return nil
-}
-
-// Load unsigned integer key within the range
-func confLoadUintKeyRange(out *uint, rec *IniRecord, min, max uint) error {
-	var val uint
-	err := confLoadUintKey(&val, rec)
-	if err == nil && (val < min || val > max) {
-		err = confBadValue(rec, "must be in range %d...%d", min, max)
-	}
-
-	if err == nil {
-		*out = val
-	}
-
-	return err
+	return true
 }

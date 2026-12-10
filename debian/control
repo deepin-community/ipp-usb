@@ -6,7 +6,7 @@ Priority: optional
 Build-Depends:
  debhelper-compat (= 13),
  dh-golang,
- golang-github-openprinting-goipp-dev,
+ golang-github-openprinting-goipp-dev (>= 1.2.0),
  golang-go (>= 2:1.14~2) | golang-any,
  libavahi-client-dev,
  libavahi-common-dev,
