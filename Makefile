@@ -9,8 +9,8 @@ ifeq ($(PREFIX),/)
 endif
 
 all:
-	-gotags -R . > tags
-	go build -ldflags "-s -w" -tags nethttpomithttp2
+	-ctags -R
+	go build -ldflags "-s -w" -tags nethttpomithttp2 -mod=vendor
 
 man:	$(MANPAGE)
 
@@ -27,4 +27,7 @@ install: all
 	install -m 644 -D -t $(PREFIX)/$(QUIRKSDIR) ipp-usb-quirks/*
 
 test:
-	go test
+	go test -mod=vendor
+
+clean:
+	rm -f ipp-usb tags

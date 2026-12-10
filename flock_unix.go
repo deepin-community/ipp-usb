@@ -1,3 +1,4 @@
+//go:build darwin || dragonfly || freebsd || linux || nacl || netbsd || openbsd || solaris
 // +build darwin dragonfly freebsd linux nacl netbsd openbsd solaris
 
 /* ipp-usb - HTTP reverse proxy, backed by IPP-over-USB connection to device
@@ -12,15 +13,16 @@ package main
 
 /*
 #include <errno.h>
-#include <unistd.h>
+#include <sys/file.h>
 
-static inline int do_lockf (int fd, int cmd, off_t len) {
-    int rc = lockf(fd, cmd, len);
+static inline int do_flock (int fd, int op) {
+    int rc = flock(fd, op);
     if (rc < 0) {
         rc = -errno;
     }
     return rc;
 }
+
 */
 import "C"
 
@@ -34,24 +36,20 @@ import (
 type FileLockCmd C.int
 
 const (
-	// Lock the file; wait if it is busy
-	FileLockWait = C.F_LOCK
+	// FileLockWait command used to lock the file; wait if it is busy
+	FileLockWait = C.LOCK_EX
 
-	// Lock the file; fail with ErrLockIsBusy if it is busy
-	FileLockNoWait = C.F_TLOCK
+	// FileLockNoWait command used to lock the file without wait.
+	// If file is busy it fails with ErrLockIsBusy error
+	FileLockNoWait = C.LOCK_EX | C.LOCK_NB
 
-	// Test the lock. Return immediately with ErrLockIsBusy
-	// if file is busy or with the nil error, if file is not
-	// busy. File locking state is not affected in both cases
-	FileLockTest = C.F_TEST
-
-	// Unlock the file
-	FileLockUnlock = C.F_ULOCK
+	// FileLockUnlock command used to unlock the file
+	FileLockUnlock = C.LOCK_UN
 )
 
 // FileLock manages file lock
 func FileLock(file *os.File, cmd FileLockCmd) error {
-	rc := C.do_lockf(C.int(file.Fd()), C.int(cmd), 0)
+	rc := C.do_flock(C.int(file.Fd()), C.int(cmd))
 	if rc == 0 {
 		return nil
 	}
