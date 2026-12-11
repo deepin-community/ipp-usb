@@ -1,3 +1,9 @@
+ipp-usb (0.9.34-1deepin0) unstable; urgency=medium
+
+  * Remove port column from ipp-usb status output to match 0.9.23 format
+
+ -- liuli <liuli@uniontech.com>  Fri, 11 Dec 2026 10:33:21 +0800
+
 ipp-usb (0.9.34-1) unstable; urgency=medium
 
   * Update to new upstream version 0.9.34.
